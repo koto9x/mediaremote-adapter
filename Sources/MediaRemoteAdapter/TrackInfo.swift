@@ -110,6 +110,25 @@ public struct TrackInfo: Codable {
             self.artwork = artwork
         }
 
+        // MediaRemote emits identifiers as strings or JSON integers depending on
+        // the player/track. An unexpected optional field must not discard valid
+        // title, playback state, and artwork. Keep string values opaque here:
+        // contentItemIdentifier can be a library/queue ID, not a catalog ID.
+        private static func decodeOptionalIdentifier(
+            _ container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
+        ) -> String? {
+            if let value = try? container.decode(String.self, forKey: key) {
+                return value
+            }
+            if let value = try? container.decode(Int64.self, forKey: key) {
+                return String(value)
+            }
+            if let value = try? container.decode(UInt64.self, forKey: key) {
+                return String(value)
+            }
+            return nil
+        }
+
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.title = try container.decodeIfPresent(String.self, forKey: .title)
@@ -135,8 +154,8 @@ public struct TrackInfo: Codable {
             self.shuffleMode = try? container.decodeIfPresent(ShuffleMode.self, forKey: .shuffleMode)
             self.repeatMode = try? container.decodeIfPresent(RepeatMode.self, forKey: .repeatMode)
             self.playbackRate = try container.decodeIfPresent(Double.self, forKey: .playbackRate)
-            self.contentItemIdentifier = try container.decodeIfPresent(String.self, forKey: .contentItemIdentifier)
-            self.albumiTunesStoreAdamIdentifier = try container.decodeIfPresent(String.self, forKey: .albumiTunesStoreAdamIdentifier)
+            self.contentItemIdentifier = Self.decodeOptionalIdentifier(container, forKey: .contentItemIdentifier)
+            self.albumiTunesStoreAdamIdentifier = Self.decodeOptionalIdentifier(container, forKey: .albumiTunesStoreAdamIdentifier)
 
             if let boolValue = try? container.decode(Bool.self, forKey: .isPlaying) {
                 self.isPlaying = boolValue

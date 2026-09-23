@@ -21,12 +21,16 @@ let package = Package(
                 .copy("Resources/run.pl")
             ]
         ),
+        .testTarget(
+            name: "MediaRemoteAdapterTests",
+            dependencies: ["MediaRemoteAdapter"]
+        ),
         .target(
             name: "CIMediaRemote",
             dependencies: [],
             publicHeadersPath: "include",
             cSettings: [
-                .unsafeFlags(["-fno-objc-arc"])
+                .unsafeFlags(["-fobjc-arc"])
             ],
             linkerSettings: [
                 .unsafeFlags(["-framework", "Foundation"]),

@@ -13,8 +13,10 @@ public class MediaController {
     private var listeningProcess: Process?
     private var listeningInputPipe: Pipe?
     private var dataBuffer = Data()
+    private var dataBufferSearchStart = 0
     private var lastTrackInfo: TrackInfo?
     private var eventCount = 0
+    private let bufferLock = NSLock()
     private let restartThreshold = 100
     private let commandQueue = DispatchQueue(label: "mediaremote-adapter.commands")
     private static let sigpipeIgnored: Void = {
@@ -112,6 +114,7 @@ public class MediaController {
         getProcess.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
 
         var getDataBuffer = Data()
+        var getDataBufferSearchStart = 0
         var callbackExecuted = false
 
         getProcess.arguments = [scriptPath, libraryPath, "get"]
@@ -129,13 +132,15 @@ public class MediaController {
             getDataBuffer.append(incomingData)
 
             guard let newlineData = "\n".data(using: .utf8),
-                  let range = getDataBuffer.firstRange(of: newlineData),
+                  let range = getDataBuffer.firstRange(of: newlineData, in: getDataBufferSearchStart..<getDataBuffer.count),
                   range.lowerBound <= getDataBuffer.count else {
+                getDataBufferSearchStart = getDataBuffer.count
                 return
             }
 
             let lineData = getDataBuffer.subdata(in: 0..<range.lowerBound)
             getDataBuffer.removeSubrange(0..<range.upperBound)
+            getDataBufferSearchStart = 0
 
             if !lineData.isEmpty && !callbackExecuted {
                 callbackExecuted = true
@@ -203,10 +208,13 @@ public class MediaController {
                 return
             }
 
+            self.bufferLock.lock()
+            defer { self.bufferLock.unlock() }
+
             self.dataBuffer.append(incomingData)
 
             guard let newlineData = "\n".data(using: .utf8) else { return }
-            while let range = self.dataBuffer.firstRange(of: newlineData) {
+            while let range = self.dataBuffer.firstRange(of: newlineData, in: self.dataBufferSearchStart..<self.dataBuffer.count) {
                 guard range.lowerBound <= self.dataBuffer.count else {
                     break
                 }
@@ -214,6 +222,7 @@ public class MediaController {
                 let lineData = self.dataBuffer.subdata(in: 0..<range.lowerBound)
 
                 self.dataBuffer.removeSubrange(0..<range.upperBound)
+                self.dataBufferSearchStart = 0
 
                 if lineData == "NIL".data(using: .utf8) {
                     DispatchQueue.main.async {
@@ -228,7 +237,7 @@ public class MediaController {
                     do {
                         let trackInfo = try JSONDecoder().decode(TrackInfo.self, from: lineData)
                         DispatchQueue.main.async {
-                            let emitted = self.preservingArtworkIfDowngrade(trackInfo)
+                            let emitted = Self.preservingArtworkIfDowngrade(trackInfo, previous: self.lastTrackInfo)
                             self.lastTrackInfo = emitted
                             self.onTrackInfoReceived?(emitted)
 
@@ -243,6 +252,8 @@ public class MediaController {
                     }
                 }
             }
+
+            self.dataBufferSearchStart = self.dataBuffer.count
         }
 
         listeningProcess?.terminationHandler = { [weak self] process in
@@ -268,6 +279,11 @@ public class MediaController {
         listeningProcess?.terminate()
         listeningProcess = nil
         listeningInputPipe = nil
+
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        dataBuffer.removeAll()
+        dataBufferSearchStart = 0
     }
 
     private func sendCommand(_ arguments: [String]) {
@@ -342,15 +358,32 @@ public class MediaController {
         sendCommand(["set_repeat_mode", String(mode.rawValue)])
     }
 
-    private func isSameTrack(_ a: TrackInfo.Payload, _ b: TrackInfo.Payload) -> Bool {
-        guard a.title == b.title, a.artist == b.artist else { return false }
+    private static func isSameTrack(_ a: TrackInfo.Payload, _ b: TrackInfo.Payload) -> Bool {
+        // Matching metadata alone is not enough: an idle browser can publish
+        // the same song as Music.app. Require a known matching source first.
+        let aBundle = a.bundleIdentifier.flatMap { $0.isEmpty ? nil : $0 }
+        let bBundle = b.bundleIdentifier.flatMap { $0.isEmpty ? nil : $0 }
+        if aBundle != nil || bBundle != nil {
+            guard let aBundle = aBundle, aBundle == bBundle else { return false }
+        } else if a.PID != nil || b.PID != nil {
+            guard let pid = a.PID, pid > 0, pid == b.PID else { return false }
+        } else {
+            guard let app = a.applicationName, !app.isEmpty,
+                  app == b.applicationName else { return false }
+        }
+        guard let title = a.title, !title.isEmpty,
+              title == b.title, a.artist == b.artist else { return false }
+        if let aID = a.contentItemIdentifier, let bID = b.contentItemIdentifier,
+           !aID.isEmpty, !bID.isEmpty, aID != bID { return false }
+        if let aID = a.albumiTunesStoreAdamIdentifier, let bID = b.albumiTunesStoreAdamIdentifier,
+           !aID.isEmpty, !bID.isEmpty, aID != bID { return false }
         let aAlbum = a.album ?? ""
         let bAlbum = b.album ?? ""
         return aAlbum == bAlbum || aAlbum.isEmpty || bAlbum.isEmpty
     }
 
-    private func preservingArtworkIfDowngrade(_ incoming: TrackInfo) -> TrackInfo {
-        guard let previous = lastTrackInfo,
+    static func preservingArtworkIfDowngrade(_ incoming: TrackInfo, previous: TrackInfo?) -> TrackInfo {
+        guard let previous = previous,
               isSameTrack(previous.payload, incoming.payload) else {
             return incoming
         }
@@ -378,6 +411,8 @@ public class MediaController {
             shuffleMode: p.shuffleMode,
             repeatMode: p.repeatMode,
             playbackRate: p.playbackRate,
+            contentItemIdentifier: p.contentItemIdentifier ?? previous.payload.contentItemIdentifier,
+            albumiTunesStoreAdamIdentifier: p.albumiTunesStoreAdamIdentifier ?? previous.payload.albumiTunesStoreAdamIdentifier,
             artwork: previous.payload.artwork
         )
         return TrackInfo(payload: merged)
@@ -388,7 +423,11 @@ public class MediaController {
         listeningProcess?.terminate()
         listeningProcess = nil
         listeningInputPipe = nil
+
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
         dataBuffer.removeAll()
+        dataBufferSearchStart = 0
         eventCount = 0
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
